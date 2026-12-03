@@ -1,0 +1,163 @@
+(() => {
+"use strict";
+const $ = (s, root=document) => root.querySelector(s);
+const escapeHTML = value => String(value ?? "").replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
+const cfg = window.ORANGESTORIES_CONFIG || {};
+const client = window.supabase?.createClient && cfg.SUPABASE_URL && cfg.SUPABASE_PUBLISHABLE_KEY
+  ? window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_PUBLISHABLE_KEY, {auth:{persistSession:false,autoRefreshToken:false}})
+  : null;
+let stories=[], page=1, perPage=9, activeCategory="all", query="", adSlots={};
+const dateLabel = value => value ? new Date(value).toLocaleDateString("en-US",{year:"numeric",month:"short",day:"numeric"}) : "";
+const plainText = html => {const d=document.createElement("div");d.innerHTML=window.DOMPurify?DOMPurify.sanitize(String(html||""),{ALLOWED_TAGS:["p","br","strong","b","em","i","u","h1","h2","h3","ul","ol","li","blockquote","a"]}):escapeHTML(html);return d.textContent||d.innerText||""};
+const wordCount = value => (plainText(value).trim().match(/\S+/g)||[]).length;
+const readTime = value => Math.max(1,Math.ceil(wordCount(value)/220))+" min read";
+const safeRichText = value => {
+  const source=String(value||"");
+  if(!source)return "<p>Chapter content will be available soon.</p>";
+  if(window.DOMPurify)return DOMPurify.sanitize(source,{USE_PROFILES:{html:true},ADD_ATTR:["target","rel"]});
+  return "<p>"+escapeHTML(source).replace(/\n/g,"</p><p>")+"</p>";
+};
+async function loadAdSlots(){
+ if(!client){adSlots={};return}
+ const {data,error}=await client.from("ad_slots").select("slot_key,label,ad_code,height_px").eq("enabled",true);
+ if(error){console.warn("OrangeStories ad slots:",error);adSlots={};return}
+ adSlots=Object.fromEntries((data||[]).map(x=>[x.slot_key,x]));
+}
+function mountAdSlots(root=document){
+ root.querySelectorAll("[data-ad-slot]").forEach(node=>{
+  const slot=adSlots[node.dataset.adSlot];
+  if(!slot||!slot.ad_code){node.hidden=true;node.replaceChildren();return}
+  node.hidden=false;node.replaceChildren();
+  const frame=document.createElement("iframe");frame.title=slot.label||"Advertisement";frame.loading="lazy";
+  frame.referrerPolicy="strict-origin-when-cross-origin";frame.setAttribute("sandbox","allow-scripts allow-popups allow-popups-to-escape-sandbox allow-forms");
+  frame.style.width="100%";frame.style.height=(Number(slot.height_px)||120)+"px";frame.style.border="0";
+  frame.srcdoc='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;padding:0;width:100%;min-height:100%;overflow:hidden}body{display:flex;justify-content:center;align-items:center}</style></head><body>'+String(slot.ad_code)+'</body></html>';
+  node.appendChild(frame);
+ });
+}
+function getViewSessionId(){
+ try{
+  let id=sessionStorage.getItem("orangestories-view-session");
+  if(!id){id=crypto.randomUUID();sessionStorage.setItem("orangestories-view-session",id)}
+  return id;
+ }catch(_){return crypto.randomUUID()}
+}
+async function recordStoryView(post,chapter){
+ if(!client||!post?.id)return;
+ const postKey="orangestories-view-post:"+post.id;
+ const chapterKey=chapter?.id?"orangestories-view-chapter:"+chapter.id:null;
+ let countPost=false,countChapter=false;
+ try{countPost=!sessionStorage.getItem(postKey);countChapter=!!chapterKey&&!sessionStorage.getItem(chapterKey)}
+ catch(_){countPost=true;countChapter=!!chapterKey}
+ if(!countPost&&!countChapter)return;
+ const session_id=getViewSessionId();
+ if(countPost){
+  const {error}=await client.from("story_view_events").insert({post_id:post.id,event_type:"post",session_id});
+  if(!error||error.code==="23505"){try{sessionStorage.setItem(postKey,"1")}catch(_){}}
+  else console.error("OrangeStories post view tracking:",error);
+ }
+ if(countChapter){
+  const {error}=await client.from("story_view_events").insert({post_id:post.id,chapter_id:chapter.id,event_type:"chapter",session_id});
+  if(!error||error.code==="23505"){try{sessionStorage.setItem(chapterKey,"1")}catch(_){}}
+  else console.error("OrangeStories chapter view tracking:",error);
+ }
+}
+function initTheme(){
+  if(localStorage.getItem("orangestories-theme")==="dark")document.body.classList.add("dark");
+  $("#themeToggle")?.addEventListener("click",()=>{document.body.classList.toggle("dark");localStorage.setItem("orangestories-theme",document.body.classList.contains("dark")?"dark":"light")});
+}
+function initMenu(){$("#menuToggle")?.addEventListener("click",()=>$("#mainNav")?.classList.toggle("open"))}
+function initCommon(){$("#year")&&($("#year").textContent=new Date().getFullYear());initTheme();initMenu()}
+function postExcerpt(post){return post.seo_description || plainText(post.intro_content || post.content || "").slice(0,180)}
+function cover(post){return post.image_url ? '<img loading="lazy" src="'+escapeHTML(post.image_url)+'" alt="'+escapeHTML(post.title)+'">' : '<span class="cover-symbol">'+(post.lang==="VI"?"✦":"✧")+'</span>'}
+function card(post){
+ const href="story.html?slug="+encodeURIComponent(post.slug);
+ const content=post.intro_content||post.content||"";
+ return '<article class="story-card"><a href="'+href+'"><div class="story-cover">'+cover(post)+'</div><div class="story-body"><div class="meta">'+escapeHTML(post.category||"Story")+' · '+escapeHTML(dateLabel(post.published_at||post.created_at))+' · '+escapeHTML(readTime(content))+'</div><h3>'+escapeHTML(post.title)+'</h3><p>'+escapeHTML(postExcerpt(post))+'</p><span class="read-link">READ STORY →</span></div></a></article>';
+}
+function renderHome(){
+ const grid=$("#storyGrid"); if(!grid)return;
+ const cats=[...new Set(stories.map(s=>s.category).filter(Boolean))].sort((a,b)=>a.localeCompare(b));
+ const filter=$("#categoryFilter");
+ if(filter){const previous=activeCategory;filter.innerHTML='<option value="all">All categories</option>'+cats.map(c=>'<option value="'+escapeHTML(c)+'">'+escapeHTML(c)+'</option>').join("");filter.value=cats.includes(previous)?previous:"all";activeCategory=filter.value;}
+ $("#categoryPills").innerHTML=["all",...cats].map(c=>'<button class="pill '+(activeCategory===c?'active':'')+'" data-cat="'+escapeHTML(c)+'">'+(c==="all"?"All stories":escapeHTML(c))+'</button>').join("");
+ const filtered=stories.filter(s=>(activeCategory==="all"||s.category===activeCategory)&&((s.title+" "+postExcerpt(s)+" "+(s.category||"")).toLowerCase().includes(query)));
+ const pages=Math.max(1,Math.ceil(filtered.length/perPage));page=Math.min(page,pages);
+ const shown=filtered.slice((page-1)*perPage,page*perPage);
+ grid.innerHTML=shown.map(card).join("");
+ mountAdSlots(document);
+ $("#emptyState").hidden=filtered.length>0;
+ $("#pagination").innerHTML=pages>1?Array.from({length:pages},(_,i)=>'<button class="page-btn '+(page===i+1?'active':'')+'" data-page="'+(i+1)+'">'+(i+1)+'</button>').join(""):"";
+ $("#categoryPills").querySelectorAll("[data-cat]").forEach(b=>b.addEventListener("click",()=>{activeCategory=b.dataset.cat;page=1;renderHome()}));
+ $("#pagination").querySelectorAll("[data-page]").forEach(b=>b.addEventListener("click",()=>{page=Number(b.dataset.page);renderHome();$("#latest").scrollIntoView({behavior:"smooth"})}));
+}
+async function loadHome(){
+ if(!client){const status=$("#loadStatus");if(status)status.textContent="The reading service is not configured. Please try again later.";return}
+ const loadStatus=$("#loadStatus");if(loadStatus)loadStatus.textContent="Loading published stories…";
+ const {data,error}=await client.from("posts").select("id,title,slug,status,category,content,lang,post_type,image_url,seo_title,seo_description,views,published_at,created_at,featured,intro_content,skip_intro,audio_youtube_url").eq("status","published").order("featured",{ascending:false}).order("published_at",{ascending:false,nullsFirst:false}).order("created_at",{ascending:false});
+ if(error){console.error("OrangeStories load posts:",error);const status=$("#loadStatus");if(status)status.textContent="Stories could not be loaded right now. Please refresh in a moment.";return}
+ stories=data||[];await loadAdSlots();const status=$("#loadStatus");if(status){status.hidden=stories.length>0;if(!stories.length)status.textContent="No published stories yet. New stories will appear here as soon as they are published.";}
+ renderHome();
+}
+function chapterRowsToContent(chapter){return chapter.content||""}
+async function renderStory(){
+ const host=$("#reader");if(!host)return;
+ if(!client){host.innerHTML='<div class="empty-state">The reading service is not configured. Please try again later.</div>';return}
+ const params=new URLSearchParams(location.search),slug=params.get("slug");
+ if(!slug){host.innerHTML='<div class="empty-state">Story not found. <a href="./">Return to the home page</a>.</div>';return}
+ const {data:post,error}=await client.from("posts").select("id,title,slug,category,content,lang,post_type,image_url,seo_title,seo_description,views,published_at,created_at,intro_content,skip_intro,audio_youtube_url").eq("slug",slug).eq("status","published").maybeSingle();
+ if(error||!post){console.error("OrangeStories story:",error);host.innerHTML='<div class="empty-state">This story is unavailable or has not been published. <a href="./">Browse published stories</a>.</div>';return}
+ let chapters=[];
+ const chapterResult=await client.from("post_chapters").select("id,chapter_number,title,slug,content,status,sort_order,published_at,views").eq("post_id",post.id).eq("status","published").order("sort_order",{ascending:true}).order("chapter_number",{ascending:true});
+ if(chapterResult.error){console.error("OrangeStories chapters:",chapterResult.error);host.innerHTML='<div class="empty-state">Chapters could not be loaded. Please try again later.</div>';return}
+ chapters=chapterResult.data||[];
+ // Older single-part stories may store their full text directly on the parent post.
+ if(!chapters.length && post.content){
+   chapters=[{id:post.id,chapter_number:1,title:"Full story",content:post.content,sort_order:0}];
+ }
+ await loadAdSlots();
+ const requested=Math.max(1,Number(params.get("chapter")||1));
+ const activeIndex=Math.min(chapters.length-1,requested-1);
+ const current=chapters[activeIndex];
+ await recordStoryView(post,current&&current.id!==post.id?current:null);
+ document.title=(post.seo_title||post.title)+" — OrangeStories";
+ const metaDescription=post.seo_description||postExcerpt(post);
+ const meta=$('meta[name="description"]');if(meta)meta.content=metaDescription;
+ const saved=JSON.parse(localStorage.getItem("orangestories-saved")||"[]");
+ const intro=post.skip_intro?"":(post.intro_content?'<section class="story-intro">'+safeRichText(post.intro_content)+'</section>':"");
+ const audio=post.audio_youtube_url?'<p class="audio-note"><a href="'+escapeHTML(post.audio_youtube_url)+'" target="_blank" rel="noopener noreferrer">Listen to the story audio ↗</a></p>':"";
+ const chapterContent=current?safeRichText(chapterRowsToContent(current)):"<p>Chapters will be available soon. Please check back later.</p>";
+ const chapterTitle=current?current.title:"Coming soon";
+ const total=chapters.length;
+ const nav=(id,dir,label,disabled)=>'<button class="tool-btn" id="'+id+'" '+(disabled?'disabled':'')+'>'+label+'</button>';
+ host.innerHTML='<div class="reading-progress" aria-hidden="true"><span id="readingProgressBar"></span></div><div class="breadcrumbs"><a href="./">Home</a> / '+escapeHTML(post.category||"Stories")+' / '+escapeHTML(post.title)+'</div>'+
+ '<header class="reader-head">'+(post.image_url?'<img class="reader-cover" src="'+escapeHTML(post.image_url)+'" alt="'+escapeHTML(post.title)+'">':"")+
+ '<div class="meta">'+escapeHTML(post.category||"Story")+' · '+escapeHTML(dateLabel(post.published_at||post.created_at))+' · '+total+' chapter'+(total===1?"":"s")+'</div><h1>'+escapeHTML(post.title)+'</h1><p>'+escapeHTML(metaDescription)+'</p>'+
+ '<div class="reader-tools"><button class="tool-btn" id="saveBtn">'+(saved.includes(post.id)?"♥ Saved":"♡ Save story")+'</button><button class="tool-btn" id="shareBtn">↗ Share</button><button class="tool-btn" id="fontDown">A−</button><button class="tool-btn" id="fontUp">A+</button></div></header>'+
+ intro+audio+'<div class="ad-slot" data-ad-slot="story_top"></div>'+
+ (total?'<div class="chapter-nav">'+nav("prevChapter","prev","← Previous",activeIndex===0)+'<span class="meta">CHAPTER '+(activeIndex+1)+' OF '+total+'</span>'+nav("nextChapter","next","Next →",activeIndex===total-1)+'</div>':"")+
+ '<article class="chapter-text" id="chapterText">'+(current&&current.image_url?'<img class="chapter-lead-image" src="'+escapeHTML(current.image_url)+'" alt="'+escapeHTML(chapterTitle)+'" loading="eager">':"")+'<h2>'+escapeHTML(chapterTitle)+'</h2>'+chapterContent+'</article><div class="ad-slot" data-ad-slot="story_inline"></div>'+
+ (total?'<div class="chapter-nav">'+nav("prevBottom","prev","← Previous chapter",activeIndex===0)+nav("nextBottom","next","Next chapter →",activeIndex===total-1)+'</div><section class="toc"><h3>Table of contents</h3><div class="toc-list">'+chapters.map((c,i)=>'<a class="'+(i===activeIndex?'active':'')+'" href="story.html?slug='+encodeURIComponent(post.slug)+'&chapter='+(i+1)+'">Chapter '+(i+1)+' — '+escapeHTML(c.title)+'</a>').join("")+'</div></section>':"")+
+ '<div class="ad-slot" data-ad-slot="story_bottom"></div><h2 class="more-heading">More stories to explore</h2><div class="story-grid">'+stories.filter(x=>x.id!==post.id).slice(0,3).map(card).join("")+'</div>'+
+ (total?'<div class="reader-sticky-nav" role="navigation" aria-label="Chapter navigation"><button class="tool-btn" id="stickyPrev" '+(activeIndex===0?'disabled':'')+'>← Previous</button><span>Chapter '+(activeIndex+1)+' / '+total+'</span><button class="button" id="stickyNext" '+(activeIndex===total-1?'disabled':'')+'>Next chapter →</button></div>':"");
+ mountAdSlots(host);
+ const go=n=>{if(n>=0&&n<total)location.href="story.html?slug="+encodeURIComponent(post.slug)+"&chapter="+(n+1)};
+ ["prevChapter","prevBottom"].forEach(id=>$("#"+id)?.addEventListener("click",()=>go(activeIndex-1)));
+ ["nextChapter","nextBottom","stickyNext"].forEach(id=>$("#"+id)?.addEventListener("click",()=>go(activeIndex+1)));
+ $("#stickyPrev")?.addEventListener("click",()=>go(activeIndex-1));
+ const progressBar=$("#readingProgressBar");
+ const updateReadingProgress=()=>{if(!progressBar)return;const max=document.documentElement.scrollHeight-window.innerHeight;const value=max>0?Math.min(100,Math.max(0,(window.scrollY/max)*100)):0;progressBar.style.width=value+"%";};
+ window.addEventListener("scroll",updateReadingProgress,{passive:true});updateReadingProgress();
+ $("#saveBtn")?.addEventListener("click",()=>{let list=JSON.parse(localStorage.getItem("orangestories-saved")||"[]");list=list.includes(post.id)?list.filter(x=>x!==post.id):[...list,post.id];localStorage.setItem("orangestories-saved",JSON.stringify(list));$("#saveBtn").textContent=list.includes(post.id)?"♥ Saved":"♡ Save story"});
+ $("#shareBtn")?.addEventListener("click",async()=>{try{await navigator.share({title:post.title,url:location.href})}catch(e){try{await navigator.clipboard.writeText(location.href);$("#shareBtn").textContent="Link copied"}catch(_){}}});
+ let size=19;$("#fontUp")?.addEventListener("click",()=>{size=Math.min(27,size+1);$("#chapterText").style.fontSize=size+"px"});$("#fontDown")?.addEventListener("click",()=>{size=Math.max(15,size-1);$("#chapterText").style.fontSize=size+"px"});
+}
+document.addEventListener("DOMContentLoaded",async()=>{
+ initCommon();
+ $("#searchInput")?.addEventListener("input",e=>{query=e.target.value.toLowerCase();page=1;renderHome()});
+ $("#categoryFilter")?.addEventListener("change",e=>{activeCategory=e.target.value;page=1;renderHome()});
+ $("#newsletterForm")?.addEventListener("submit",e=>{e.preventDefault();$("#newsletterMessage").textContent="Thanks for your interest! Email subscriptions are not enabled yet."});
+ await loadHome();
+ await renderStory();
+});
+})();
